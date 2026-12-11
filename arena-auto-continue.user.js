@@ -2,7 +2,7 @@
 // @name         Arena.ai 自动「继续工作」
 // @name:en      Arena.ai Auto Continue
 // @namespace    https://github.com/Limkon/youhou
-// @version      1.3.1
+// @version      1.3.2
 // @description  在 arena.ai 上，只要弹出「继续工作 / Continue working / 继续」这类询问按钮，就自动帮你点掉，长任务不再中途停下。
 // @author       Limkon
 // @match        https://arena.ai/*
@@ -429,22 +429,20 @@
   }
 
   function findSendButton(editor) {
-    // 只在输入框所属表单或附近容器中寻找，且不能误点停止按钮。
-    let scope = editor.closest('form');
-    if (!scope) {
-      scope = editor.parentElement;
-      for (let i = 0; scope && i < 5; i++, scope = scope.parentElement) {
-        if (scope.querySelector('button[type="submit"], button[aria-label], button[title]')) break;
-      }
+    // 在所属表单内或逐级搜索附近容器，不因附件等其他按钮提前停止。
+    const form = editor.closest('form');
+    let scope = form || editor.parentElement;
+    for (let depth = 0; scope && depth < 6; depth++, scope = form ? null : scope.parentElement) {
+      const buttons = Array.from(scope.querySelectorAll('button, [role="button"]')).filter((button) => {
+        if (isOwnUI(button)) return false;
+        const labels = [button.getAttribute('aria-label'), button.getAttribute('title'), button.textContent].map((s) => (s || '').trim()).filter(Boolean);
+        if (labels.some((label) => /stop|cancel|停止|取消/i.test(label))) return false;
+        return button.getAttribute('data-perf-target') === 'send' || labels.some((label) => /^(send|send message|发送|发送消息)$/i.test(label)) || button.getAttribute('type') === 'submit';
+      });
+      if (buttons.length === 1) return buttons[0];
+      if (buttons.length > 1) return null;
     }
-    if (!scope) return null;
-    const buttons = Array.from(scope.querySelectorAll('button, [role="button"]')).filter((button) => {
-      if (isOwnUI(button)) return false;
-      const labels = [button.getAttribute('aria-label'), button.getAttribute('title'), button.textContent].map((s) => (s || '').trim()).filter(Boolean);
-      if (labels.some((label) => /stop|cancel|停止|取消/i.test(label))) return false;
-      return labels.some((label) => /^(send|send message|发送|发送消息)$/i.test(label)) || button.getAttribute('type') === 'submit';
-    });
-    return buttons.length === 1 ? buttons[0] : null;
+    return null;
   }
 
   function setEditorText(editor, text) {
@@ -463,18 +461,18 @@
   function scheduleLimitContinue(noticeCount) {
     const pageKey = limitKey;
     const editor = findComposer();
-    if (!editor || editorText(editor).trim() || !findSendButton(editor)) return false;
+    if (!editor || editorText(editor).trim()) return false;
     log('发现工具调用上限提示，准备续发');
     pendingTimer = setTimeout(() => {
       pendingTimer = null;
       if (!cfg.enabled || pageKey !== ('arena_auto_continue_limit:' + location.pathname + location.search) || limitNotices().length !== noticeCount || findComposer() !== editor || editorText(editor).trim()) return;
-      if (!findSendButton(editor) || !setEditorText(editor, '继续')) return;
+      if (!setEditorText(editor, '继续')) return;
       // 单独随机等待；期间用户修改、暂停或提示消失，都不会发送。
       pendingTimer = setTimeout(() => {
         pendingTimer = null;
         if (!cfg.enabled || pageKey !== ('arena_auto_continue_limit:' + location.pathname + location.search) || limitNotices().length !== noticeCount || findComposer() !== editor || editorText(editor).trim() !== '继续') return;
         const send = findSendButton(editor);
-        if (!send || !isVisible(send)) return;
+        if (!send || !isVisible(send)) { log('未找到可用的发送按钮，保留输入框内容'); return; }
         // 点击前记账，避免同步 DOM 更新重入；跨刷新也不重复发送同一提示。
         handledLimitCount = noticeCount;
         try { sessionStorage.setItem(limitKey, String(noticeCount)); } catch (e) { /* ignore */ }
@@ -782,7 +780,7 @@
     const editor = findComposer();
     const send = editor && findSendButton(editor);
     return {
-      version: '1.3.1',
+      version: '1.3.2',
       enabled: !!cfg.enabled,
       noticeCount: limitNotices().length,
       handledNoticeCount: handledLimitCount,
