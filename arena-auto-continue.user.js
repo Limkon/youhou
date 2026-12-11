@@ -2,7 +2,7 @@
 // @name         Arena.ai 自动「继续工作」
 // @name:en      Arena.ai Auto Continue
 // @namespace    https://github.com/Limkon/youhou
-// @version      1.0.0
+// @version      1.3.1
 // @description  在 arena.ai 上，只要弹出「继续工作 / Continue working / 继续」这类询问按钮，就自动帮你点掉，长任务不再中途停下。
 // @author       Limkon
 // @match        https://arena.ai/*
@@ -27,6 +27,7 @@
   })();
   const log = (...args) => console.log('%c[自动继续]', 'color:#60a5fa;font-weight:600', ...args);
   const now = () => Date.now();
+  const randomBetween = (min, max) => Math.floor(min + Math.random() * (max - min + 1));
 
   /* =========================================================
    * 1. 配置（优先 GM 存储，退化为 localStorage）
@@ -35,7 +36,7 @@
 
   const DEFAULTS = {
     enabled: true,        // 总开关
-    delay: 700,           // 找到按钮后等多久再点（ms），给弹窗动画留时间
+    delay: 700,           // 随机点击延时的基准值（ms）
     cooldown: 1500,       // 两次自动点击之间的最小间隔（ms）
     onlyInDialog: false,  // 只在弹窗/模态框里点击（更保守）
     uiHidden: false,      // 是否隐藏左下角悬浮按钮
@@ -262,7 +263,7 @@
       if (!isVisible(el)) continue;
 
       const inDialog = !!closestAcross(el, DIALOG_SEL);
-      if (cfg.onlyInDialog && !inDialog) continue;
+      if ((cfg.onlyInDialog || m.tier === 1) && !inDialog) continue;
 
       let score = m.tier === 2 ? 100 : 40;
       if (inDialog) score += 60;
@@ -345,19 +346,172 @@
   let pendingTimer = null;
   let pendingEl = null;
 
+  // 每个页面地址记录已处理的提示数量，刷新后不重复发送旧提示。
+  const LIMIT_TEXT = 'The agent reached the tool-call limit for this turn. Send a message to continue where it left off.';
+  let limitKey = '';
+  let handledLimitCount = 0;
+  let baselineUntil = 0;
+  let buttonLocked = false;
+  let buttonAbsentSince = 0;
+  let buttonKey = '';
+  function syncLimitPage() {
+    const key = 'arena_auto_continue_limit:' + location.pathname + location.search;
+    if (key === limitKey) return;
+    limitKey = key;
+    buttonKey = key + ':button-locked';
+    buttonLocked = false;
+    buttonAbsentSince = 0;
+    try { buttonLocked = sessionStorage.getItem(buttonKey) === '1'; } catch (e) { /* ignore */ }
+    // 页面进入后先观察历史内容；已存在的提示不自动续发。
+    baselineUntil = now() + 5000;
+    handledLimitCount = 0;
+    try { handledLimitCount = Number(sessionStorage.getItem(key)) || 0; } catch (e) { /* ignore */ }
+  }
+
+  function limitNotices() {
+    // 文案可能被多个 span / font 标签拆开；仅检查最小的匹配容器，
+    // 避免把整个对话区域当作一个提示，也避免嵌套元素重复计数。
+    const matches = new Set();
+    const checked = new Set();
+    const expected = normalize(LIMIT_TEXT);
+    for (const root of [document, ...shadowRoots]) {
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (!node.nodeValue || !node.nodeValue.trim()) continue;
+        let el = node.parentElement;
+        if (!el || isOwnUI(el) || el.closest('textarea, input, [contenteditable="true"], script, style')) continue;
+        for (let depth = 0; el && depth < 12; depth++, el = el.parentElement) {
+          if (checked.has(el)) continue;
+          checked.add(el);
+          const text = el.textContent || '';
+          if (text.length > 600) break;
+          if (!normalize(text).includes(expected)) continue;
+          if (closestAcross(el, '[hidden], [aria-hidden="true"], [inert]')) continue;
+          const style = getComputedStyle(el);
+          if (style.display !== 'none' && style.visibility !== 'hidden') matches.add(el);
+        }
+      }
+    }
+    const all = Array.from(matches);
+    return all.filter((el) => !all.some((other) => other !== el && el.contains(other)));
+  }
+
+  function updateButtonLock() {
+    if (!buttonLocked) return;
+    // 禁用中的按钮也视为仍然存在，避免请求进行中重新解锁。
+    const present = collectCandidates().some((el) => {
+      if (isOwnUI(el) || !matchTier(el) || !el.isConnected) return false;
+      if (closestAcross(el, '[hidden], [aria-hidden="true"], [inert]')) return false;
+      const style = getComputedStyle(el);
+      return style.display !== 'none' && style.visibility !== 'hidden';
+    });
+    if (present) { buttonAbsentSince = 0; return; }
+    if (!buttonAbsentSince) buttonAbsentSince = now();
+    if (now() - buttonAbsentSince < 10000) return;
+    buttonLocked = false;
+    try { sessionStorage.removeItem(buttonKey); } catch (e) { /* ignore */ }
+    log('继续按钮已消失，重新等待下一次提示');
+  }
+
+  function findComposer() {
+    const editors = [];
+    for (const root of [document, ...shadowRoots]) {
+      for (const el of root.querySelectorAll('textarea, [contenteditable="true"][role="textbox"], [contenteditable="true"][data-placeholder], [contenteditable="true"][data-lexical-editor]')) {
+        if (!isOwnUI(el) && !el.readOnly && isVisible(el)) editors.push(el);
+      }
+    }
+    return editors.length === 1 ? editors[0] : null;
+  }
+
+  function editorText(el) {
+    return el.tagName === 'TEXTAREA' ? el.value : el.textContent;
+  }
+
+  function findSendButton(editor) {
+    // 只在输入框所属表单或附近容器中寻找，且不能误点停止按钮。
+    let scope = editor.closest('form');
+    if (!scope) {
+      scope = editor.parentElement;
+      for (let i = 0; scope && i < 5; i++, scope = scope.parentElement) {
+        if (scope.querySelector('button[type="submit"], button[aria-label], button[title]')) break;
+      }
+    }
+    if (!scope) return null;
+    const buttons = Array.from(scope.querySelectorAll('button, [role="button"]')).filter((button) => {
+      if (isOwnUI(button)) return false;
+      const labels = [button.getAttribute('aria-label'), button.getAttribute('title'), button.textContent].map((s) => (s || '').trim()).filter(Boolean);
+      if (labels.some((label) => /stop|cancel|停止|取消/i.test(label))) return false;
+      return labels.some((label) => /^(send|send message|发送|发送消息)$/i.test(label)) || button.getAttribute('type') === 'submit';
+    });
+    return buttons.length === 1 ? buttons[0] : null;
+  }
+
+  function setEditorText(editor, text) {
+    editor.focus();
+    if (editor.tagName === 'TEXTAREA') {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+      setter.call(editor, text);
+      editor.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    } else {
+      // execCommand 让常见富文本编辑器接收到正常的 input 事件。
+      if (!document.execCommand || !document.execCommand('insertText', false, text)) return false;
+    }
+    return editorText(editor).trim() === text;
+  }
+
+  function scheduleLimitContinue(noticeCount) {
+    const pageKey = limitKey;
+    const editor = findComposer();
+    if (!editor || editorText(editor).trim() || !findSendButton(editor)) return false;
+    log('发现工具调用上限提示，准备续发');
+    pendingTimer = setTimeout(() => {
+      pendingTimer = null;
+      if (!cfg.enabled || pageKey !== ('arena_auto_continue_limit:' + location.pathname + location.search) || limitNotices().length !== noticeCount || findComposer() !== editor || editorText(editor).trim()) return;
+      if (!findSendButton(editor) || !setEditorText(editor, '继续')) return;
+      // 单独随机等待；期间用户修改、暂停或提示消失，都不会发送。
+      pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        if (!cfg.enabled || pageKey !== ('arena_auto_continue_limit:' + location.pathname + location.search) || limitNotices().length !== noticeCount || findComposer() !== editor || editorText(editor).trim() !== '继续') return;
+        const send = findSendButton(editor);
+        if (!send || !isVisible(send)) return;
+        // 点击前记账，避免同步 DOM 更新重入；跨刷新也不重复发送同一提示。
+        handledLimitCount = noticeCount;
+        try { sessionStorage.setItem(limitKey, String(noticeCount)); } catch (e) { /* ignore */ }
+        doClick(send);
+        lastClickAt = now();
+        clickCount++;
+        refreshBadge();
+        showToast('已发送：继续');
+        log('已发送继续');
+      }, randomBetween(600, 1600));
+    }, randomBetween(1500, 3500));
+    return true;
+  }
+
   function tick() {
     if (!cfg.enabled) return;
     if (pendingTimer) return;                          // 已经有一次点击在排队
     if (!document.body) return;
-    if (now() - lastClickAt < cfg.cooldown) return;    // 冷却中
-
+    syncLimitPage();
     tickCount++;
     // Shadow DOM 不用每次都全量扫，5 次扫一次就够
     if (tickCount % 5 === 1) refreshShadowRoots();
+    updateButtonLock();
+    const notices = limitNotices();
+    if (now() < baselineUntil) {
+      handledLimitCount = Math.max(handledLimitCount, notices.length);
+      try { sessionStorage.setItem(limitKey, String(handledLimitCount)); } catch (e) { /* ignore */ }
+    }
+    if (now() - lastClickAt < cfg.cooldown) return;
 
     const hit = findBestCandidate();
-    if (!hit) return;
+    if (!hit || buttonLocked) {
+      if (now() >= baselineUntil && notices.length > handledLimitCount) scheduleLimitContinue(notices.length);
+      return;
+    }
 
+    const pageKey = limitKey;
     log('发现继续按钮：', hit.text || hit.el);
     pendingEl = hit.el;
 
@@ -366,16 +520,19 @@
       const el = pendingEl;
       pendingEl = null;
 
-      if (!cfg.enabled || !el || !el.isConnected) return;
-      if (!matchTier(el) || !isVisible(el)) return;    // 弹窗可能已经自己消失
+      if (!cfg.enabled || pageKey !== ('arena_auto_continue_limit:' + location.pathname + location.search) || !el || !el.isConnected) return;
+      if (buttonLocked || !matchTier(el) || !isVisible(el) || (cfg.onlyInDialog && !closestAcross(el, DIALOG_SEL)) || (matchTier(el) === 1 && !closestAcross(el, DIALOG_SEL))) return;    // 弹窗可能已经自己消失
 
+      buttonLocked = true;
+      buttonAbsentSince = 0;
+      try { sessionStorage.setItem(buttonKey, '1'); } catch (e) { /* ignore */ }
       doClick(el);
       lastClickAt = now();
       clickCount++;
       refreshBadge();
       showToast(`已点击：${hit.text || '继续'}`);
       log('已点击，累计', clickCount, '次');
-    }, Math.max(0, Number(cfg.delay) || 0));
+    }, Math.max(0, Number(cfg.delay) || 0) + randomBetween(500, 2000));
   }
 
   let scheduled = false;
@@ -490,7 +647,7 @@
       <div class="panel" hidden>
         <h3>⚡ Arena 自动继续</h3>
         <div class="row">
-          <label for="yyh-delay">点击前延迟 (ms)</label>
+          <label for="yyh-delay">点击基准延迟 (ms)</label>
           <input id="yyh-delay" type="number" min="0" max="10000" step="100">
         </div>
         <div class="row">
@@ -608,6 +765,11 @@
    * ========================================================= */
   function setEnabled(value) {
     cfg.enabled = !!value;
+    if (!cfg.enabled && pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+      pendingEl = null;
+    }
     saveCfg();
     refreshBadge();
     if (ui) ui.wrap.querySelector('.panel').hidden = true;
@@ -615,11 +777,32 @@
     if (cfg.enabled) tick();
   }
 
+  function getStatus() {
+    syncLimitPage();
+    const editor = findComposer();
+    const send = editor && findSendButton(editor);
+    return {
+      version: '1.3.1',
+      enabled: !!cfg.enabled,
+      noticeCount: limitNotices().length,
+      handledNoticeCount: handledLimitCount,
+      baselineRemainingMs: Math.max(0, baselineUntil - now()),
+      editorFound: !!editor,
+      editorEmpty: editor ? !editorText(editor).trim() : null,
+      sendFound: !!send,
+      sendEnabled: send ? isVisible(send) : null,
+      pending: !!pendingTimer,
+    };
+  }
+
   function registerMenus() {
     if (typeof GM_registerMenuCommand !== 'function') return;
+    GM_registerMenuCommand('🔎 查看识别状态', () => {
+      prompt('复制以下诊断信息（不包含对话或草稿）：', JSON.stringify(getStatus()));
+    });
     GM_registerMenuCommand('⚡ 开 / 关 自动继续', () => setEnabled(!cfg.enabled));
     GM_registerMenuCommand('⚙ 设置点击延迟…', () => {
-      const v = prompt('点击前延迟（毫秒，建议 500~1500）', String(cfg.delay));
+      const v = prompt('点击基准延迟（毫秒，另加随机 500~2000）', String(cfg.delay));
       if (v === null) return;
       cfg.delay = Math.max(0, Math.min(10000, Number(v) || 0));
       saveCfg();
@@ -661,6 +844,7 @@
         enable: () => setEnabled(true),
         disable: () => setEnabled(false),
         clickNow: () => tick(),
+        status: getStatus,
         addPhrase: (text) => {
           const n = normalize(text);
           if (n) { STRONG.add(n); log('已加入自定义文案：', text); }
