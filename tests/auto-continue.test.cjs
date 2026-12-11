@@ -135,7 +135,7 @@ test('油猴菜单能在隔离环境中显示无隐私内容的诊断', async ()
   try {
     await pause(60);
     commands['🔎 查看识别状态']();
-    assert.equal(result.version, '1.3.2');
+    assert.equal(result.version, '1.3.3');
     assert.equal(result.editorEmpty, false);
     assert.equal(JSON.stringify(result).includes('秘密'), false);
   } finally { dom.window.close(); }
@@ -173,5 +173,37 @@ test('输入后没有可用发送按钮时保留文字且不误点', async () =>
     await pause(330);
     assert.equal(clicks, 0);
     assert.equal(dom.window.document.querySelector('textarea').value, '继续');
+  } finally { dom.window.close(); }
+});
+
+
+test('同一页面仅尝试一次自动续发，即使出现更多提示', async () => {
+  let sent = 0;
+  const dom = create(form, w => {
+    wireForm(w, () => { sent++; w.document.querySelector('textarea').value = ''; });
+  });
+  try {
+    await pause(220);
+    const addNotice = () => { const p = dom.window.document.createElement('p'); p.textContent = notice; dom.window.document.body.prepend(p); };
+    addNotice(); await pause(330);
+    assert.equal(sent, 1);
+    addNotice(); await pause(330);
+    assert.equal(sent, 1);
+    assert.equal(dom.window.__arenaAutoContinue.status().limitAttempted, true);
+  } finally { dom.window.close(); }
+});
+
+test('刷新后已尝试的页面不会再次自动输入', async () => {
+  let sent = 0;
+  const dom = create(form, w => {
+    w.sessionStorage.setItem('arena_auto_continue_limit:/agent/test:attempted', '1');
+    wireForm(w, () => sent++);
+  });
+  try {
+    await pause(220);
+    const p = dom.window.document.createElement('p'); p.textContent = notice; dom.window.document.body.prepend(p);
+    await pause(330);
+    assert.equal(sent, 0);
+    assert.equal(dom.window.document.querySelector('textarea').value, '');
   } finally { dom.window.close(); }
 });

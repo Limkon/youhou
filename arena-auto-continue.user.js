@@ -2,7 +2,7 @@
 // @name         Arena.ai 自动「继续工作」
 // @name:en      Arena.ai Auto Continue
 // @namespace    https://github.com/Limkon/youhou
-// @version      1.3.2
+// @version      1.3.3
 // @description  在 arena.ai 上，只要弹出「继续工作 / Continue working / 继续」这类询问按钮，就自动帮你点掉，长任务不再中途停下。
 // @author       Limkon
 // @match        https://arena.ai/*
@@ -350,6 +350,7 @@
   const LIMIT_TEXT = 'The agent reached the tool-call limit for this turn. Send a message to continue where it left off.';
   let limitKey = '';
   let handledLimitCount = 0;
+  let limitAttempted = false;
   let baselineUntil = 0;
   let buttonLocked = false;
   let buttonAbsentSince = 0;
@@ -359,6 +360,8 @@
     if (key === limitKey) return;
     limitKey = key;
     buttonKey = key + ':button-locked';
+    limitAttempted = false;
+    try { limitAttempted = sessionStorage.getItem(key + ':attempted') === '1'; } catch (e) { limitAttempted = true; }
     buttonLocked = false;
     buttonAbsentSince = 0;
     try { buttonLocked = sessionStorage.getItem(buttonKey) === '1'; } catch (e) { /* ignore */ }
@@ -458,6 +461,18 @@
     return editorText(editor).trim() === text;
   }
 
+  // 每个会话页面只允许一次自动输入尝试。提前落盘，失败也不重试。
+  // 存储不可用时不自动续发，防止刷新或多 frame 重复输入。
+  function claimLimitAttempt() {
+    if (limitAttempted) return false;
+    try {
+      if (sessionStorage.getItem(limitKey + ':attempted') === '1') return false;
+      sessionStorage.setItem(limitKey + ':attempted', '1');
+      limitAttempted = true;
+      return true;
+    } catch (e) { limitAttempted = true; return false; }
+  }
+
   function scheduleLimitContinue(noticeCount) {
     const pageKey = limitKey;
     const editor = findComposer();
@@ -466,6 +481,7 @@
     pendingTimer = setTimeout(() => {
       pendingTimer = null;
       if (!cfg.enabled || pageKey !== ('arena_auto_continue_limit:' + location.pathname + location.search) || limitNotices().length !== noticeCount || findComposer() !== editor || editorText(editor).trim()) return;
+      if (!claimLimitAttempt()) return;
       if (!setEditorText(editor, '继续')) return;
       // 单独随机等待；期间用户修改、暂停或提示消失，都不会发送。
       pendingTimer = setTimeout(() => {
@@ -505,7 +521,7 @@
 
     const hit = findBestCandidate();
     if (!hit || buttonLocked) {
-      if (now() >= baselineUntil && notices.length > handledLimitCount) scheduleLimitContinue(notices.length);
+      if (!limitAttempted && now() >= baselineUntil && notices.length > handledLimitCount) scheduleLimitContinue(notices.length);
       return;
     }
 
@@ -780,10 +796,11 @@
     const editor = findComposer();
     const send = editor && findSendButton(editor);
     return {
-      version: '1.3.2',
+      version: '1.3.3',
       enabled: !!cfg.enabled,
       noticeCount: limitNotices().length,
       handledNoticeCount: handledLimitCount,
+      limitAttempted,
       baselineRemainingMs: Math.max(0, baselineUntil - now()),
       editorFound: !!editor,
       editorEmpty: editor ? !editorText(editor).trim() : null,
@@ -797,6 +814,18 @@
     if (typeof GM_registerMenuCommand !== 'function') return;
     GM_registerMenuCommand('🔎 查看识别状态', () => {
       prompt('复制以下诊断信息（不包含对话或草稿）：', JSON.stringify(getStatus()));
+    });
+    GM_registerMenuCommand('🔓 允许下一次上限提示续发', () => {
+      syncLimitPage();
+      if (!confirm('解除本页面的单次续发限制？当前已有的上限提示会跳过，只有新出现的提示才可能触发。')) return;
+      // 当前显示的提示算作历史，避免一解锁就重复处理旧提示。
+      handledLimitCount = Math.max(handledLimitCount, limitNotices().length);
+      try {
+        sessionStorage.setItem(limitKey, String(handledLimitCount));
+        sessionStorage.removeItem(limitKey + ':attempted');
+        limitAttempted = false;
+        log('已解除单次续发限制，等待新的上限提示');
+      } catch (e) { log('存储不可用，不能解除续发限制'); }
     });
     GM_registerMenuCommand('⚡ 开 / 关 自动继续', () => setEnabled(!cfg.enabled));
     GM_registerMenuCommand('⚙ 设置点击延迟…', () => {
