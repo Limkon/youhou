@@ -135,8 +135,43 @@ test('油猴菜单能在隔离环境中显示无隐私内容的诊断', async ()
   try {
     await pause(60);
     commands['🔎 查看识别状态']();
-    assert.equal(result.version, '1.3.1');
+    assert.equal(result.version, '1.3.2');
     assert.equal(result.editorEmpty, false);
     assert.equal(JSON.stringify(result).includes('秘密'), false);
+  } finally { dom.window.close(); }
+});
+
+
+test('输入后才出现发送按钮时仍能续发', async () => {
+  const sent = [];
+  const dom = create('<section><button aria-label="Attach">附件</button><div><textarea></textarea></div></section>', w => {
+    const editor = w.document.querySelector('textarea');
+    editor.addEventListener('input', () => {
+      const button = w.document.createElement('button');
+      button.type = 'button'; button.setAttribute('aria-label', 'Send message');
+      button.setAttribute('data-perf-target', 'send');
+      button.addEventListener('click', () => sent.push(editor.value));
+      w.document.querySelector('section').append(button);
+    });
+  });
+  try {
+    await pause(220);
+    const p = dom.window.document.createElement('p'); p.textContent = notice; dom.window.document.body.prepend(p);
+    await pause(330);
+    assert.deepEqual(sent, ['继续']);
+  } finally { dom.window.close(); }
+});
+
+test('输入后没有可用发送按钮时保留文字且不误点', async () => {
+  let clicks = 0;
+  const dom = create('<section><textarea></textarea><button aria-label="Stop">停止</button></section>', w => {
+    w.document.querySelector('button').addEventListener('click', () => clicks++);
+  });
+  try {
+    await pause(220);
+    const p = dom.window.document.createElement('p'); p.textContent = notice; dom.window.document.body.prepend(p);
+    await pause(330);
+    assert.equal(clicks, 0);
+    assert.equal(dom.window.document.querySelector('textarea').value, '继续');
   } finally { dom.window.close(); }
 });
